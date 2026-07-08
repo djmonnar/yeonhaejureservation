@@ -15,7 +15,7 @@ scheduler = AsyncIOScheduler(timezone="Asia/Seoul")
 APP_VERSION = "reservation-firestore-20260708"
 
 # 카카오 버튼/링크에 쓰이는 이 서비스의 공개 URL (Render 배포 후 환경변수로 설정)
-BASE_URL = os.environ.get("BASE_URL", "https://yeonhaejureservation.onrender.com")
+BASE_URL = os.environ.get("BASE_URL", "https://yeonhaeju-reservation.onrender.com")
 
 app.add_middleware(
     CORSMiddleware,

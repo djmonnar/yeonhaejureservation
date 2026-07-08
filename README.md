@@ -35,7 +35,7 @@ python main.py
 1. 이 repo를 Render에 새 Web Service(Docker)로 연결 — `render.yaml` 참고 (디스크 불필요)
 2. 환경변수 설정:
    - `FIREBASE_SERVICE_ACCOUNT_JSON` — 트래커 Render 서비스의 같은 값 복사
-   - `FIREBASE_PROJECT_ID` — `naver-637b4`
+   - `FIREBASE_PROJECT_ID` — `yeonhaeju` (서비스 계정 JSON에도 들어있어 생략 가능)
    - `BASE_URL` — 배포된 실제 주소
    - `GMAIL_CLIENT_ID` / `GMAIL_CLIENT_SECRET` / `GMAIL_REFRESH_TOKEN` (선택 — Gmail 동기화용)
 
