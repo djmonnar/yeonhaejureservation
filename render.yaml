@@ -6,17 +6,19 @@ services:
     envVars:
       - key: PORT
         value: 8000
-      - key: RES_DB
-        value: /app/data/reservations.db
+      # 이 서비스의 공개 URL — 카카오 버튼 링크에 사용. 배포 후 실제 주소로 설정.
       - key: BASE_URL
         sync: false
+      # 예약 데이터는 Firestore에 저장 (무료 플랜은 영구 디스크가 없어 SQLite 사용 불가).
+      # 트래커와 같은 Firebase 프로젝트의 서비스 계정 JSON을 그대로 붙여넣으면 됨.
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      # 네이버 예약 Gmail 동기화용 (없으면 예약 페이지·카톡봇만 동작)
       - key: GMAIL_CLIENT_ID
         sync: false
       - key: GMAIL_CLIENT_SECRET
         sync: false
       - key: GMAIL_REFRESH_TOKEN
         sync: false
-    disk:
-      name: reservation-data
-      mountPath: /app/data
-      sizeGB: 1

@@ -6,14 +6,16 @@ from apscheduler.triggers.cron import CronTrigger
 from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime, timezone, timedelta
-import asyncio, sqlite3, os, json
+import asyncio, os, json
+
+import store
 
 app = FastAPI(title="연해주 예약 시스템")
 scheduler = AsyncIOScheduler(timezone="Asia/Seoul")
-APP_VERSION = "reservation-standalone-20260708"
+APP_VERSION = "reservation-firestore-20260708"
 
 # 카카오 버튼/링크에 쓰이는 이 서비스의 공개 URL (Render 배포 후 환경변수로 설정)
-BASE_URL = os.environ.get("BASE_URL", "https://yeonhaeju-reservation.onrender.com")
+BASE_URL = os.environ.get("BASE_URL", "https://yeonhaejureservation.onrender.com")
 
 app.add_middleware(
     CORSMiddleware,
@@ -22,35 +24,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ═══════════════════════════════════════════════
-#  예약 DB  (Render Disk 마운트 경로)
-# ═══════════════════════════════════════════════
-RES_DB = os.environ.get("RES_DB", "/app/data/reservations.db")
-
-def get_res_db():
-    conn = sqlite3.connect(RES_DB)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-def init_res_db():
-    os.makedirs(os.path.dirname(RES_DB), exist_ok=True) if os.path.dirname(RES_DB) else None
-    conn = get_res_db()
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS reservations (
-            id      TEXT PRIMARY KEY,
-            date    TEXT NOT NULL,
-            time    TEXT NOT NULL,
-            name    TEXT NOT NULL,
-            adult   INTEGER DEFAULT 0,
-            child   INTEGER DEFAULT 0,
-            cset    INTEGER DEFAULT 0,
-            menu    TEXT DEFAULT '',
-            note    TEXT DEFAULT '',
-            created TEXT DEFAULT (datetime('now','localtime'))
-        )
-    """)
-    conn.commit()
-    conn.close()
 
 class Reservation(BaseModel):
     id: str
@@ -81,12 +54,8 @@ async def ping():
 
 @app.on_event("startup")
 async def startup():
-    init_res_db()
-    init_gmail_log_db()  # Gmail 로그 테이블 초기화
     # 네이버 Gmail 동기화: 10분마다
     scheduler.add_job(sync_naver_gmail, "interval", minutes=10, id="gmail_sync", replace_existing=True)
-    # 자동 백업: 매일 자정
-    scheduler.add_job(auto_backup, CronTrigger(hour=0, minute=0, timezone="Asia/Seoul"), id="auto_backup", replace_existing=True)
     scheduler.add_job(keep_alive, "interval", minutes=14, id="keep_alive", replace_existing=True)
     scheduler.start()
     print("스케줄러 시작")
@@ -113,67 +82,36 @@ async def manual_page():
     return FileResponse("manual.html")
 
 # ═══════════════════════════════════════════════
-#  예약 REST API
+#  예약 REST API  (저장: Firestore)
 # ═══════════════════════════════════════════════
 @app.get("/api/reservations")
-def get_reservations(date: Optional[str] = None):
-    conn = get_res_db()
-    rows = conn.execute(
-        "SELECT * FROM reservations WHERE date=? ORDER BY time" if date else
-        "SELECT * FROM reservations ORDER BY date, time",
-        (date,) if date else ()
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+async def get_reservations(date: Optional[str] = None):
+    return await asyncio.to_thread(store.list_reservations, date)
 
 @app.post("/api/reservations")
-def add_reservation(r: Reservation):
-    conn = get_res_db()
-    try:
-        conn.execute(
-            "INSERT INTO reservations (id,date,time,name,adult,child,cset,menu,note) VALUES (?,?,?,?,?,?,?,?,?)",
-            (r.id,r.date,r.time,r.name,r.adult,r.child,r.cset,r.menu,r.note)
-        )
-        conn.commit()
-    except sqlite3.IntegrityError:
-        conn.close()
+async def add_reservation(r: Reservation):
+    created = await asyncio.to_thread(store.insert_reservation, r.model_dump())
+    if not created:
         raise HTTPException(status_code=400, detail="이미 존재하는 ID")
-    conn.close()
     return {"ok": True}
 
 @app.put("/api/reservations/{rid}")
-def update_reservation(rid: str, r: Reservation):
-    conn = get_res_db()
-    conn.execute(
-        "UPDATE reservations SET date=?,time=?,name=?,adult=?,child=?,cset=?,menu=?,note=? WHERE id=?",
-        (r.date,r.time,r.name,r.adult,r.child,r.cset,r.menu,r.note,rid)
-    )
-    conn.commit(); conn.close()
+async def update_reservation(rid: str, r: Reservation):
+    fields = r.model_dump()
+    fields.pop("id", None)
+    await asyncio.to_thread(store.update_reservation, rid, fields)
     return {"ok": True}
 
 @app.delete("/api/reservations/{rid}")
-def delete_reservation(rid: str):
-    conn = get_res_db()
-    conn.execute("DELETE FROM reservations WHERE id=?", (rid,))
-    conn.commit(); conn.close()
+async def delete_reservation(rid: str):
+    await asyncio.to_thread(store.delete_reservation, rid)
     return {"ok": True}
 
 @app.post("/api/reservations/bulk")
-def bulk_add(items: list[Reservation]):
-    conn = get_res_db()
-    added = updated = 0
-    for r in items:
-        if conn.execute("SELECT id FROM reservations WHERE id=?", (r.id,)).fetchone():
-            conn.execute(
-                "UPDATE reservations SET date=?,time=?,name=?,adult=?,child=?,cset=?,menu=?,note=? WHERE id=?",
-                (r.date,r.time,r.name,r.adult,r.child,r.cset,r.menu,r.note,r.id)
-            ); updated += 1
-        else:
-            conn.execute(
-                "INSERT INTO reservations (id,date,time,name,adult,child,cset,menu,note) VALUES (?,?,?,?,?,?,?,?,?)",
-                (r.id,r.date,r.time,r.name,r.adult,r.child,r.cset,r.menu,r.note)
-            ); added += 1
-    conn.commit(); conn.close()
+async def bulk_add(items: list[Reservation]):
+    added, updated = await asyncio.to_thread(
+        store.bulk_upsert, [i.model_dump() for i in items]
+    )
     return {"ok": True, "added": added, "updated": updated}
 
 # ═══════════════════════════════════════════════
@@ -240,11 +178,7 @@ async def kakao_today(request: Request):
     d = now_kst()
     today = d.strftime("%Y-%m-%d")
     dow = DOW_MAP[d.weekday()]
-    conn = get_res_db()
-    rsvs = [dict(r) for r in conn.execute(
-        "SELECT * FROM reservations WHERE date=? ORDER BY time", (today,)
-    ).fetchall()]
-    conn.close()
+    rsvs = await asyncio.to_thread(store.list_reservations, today)
     text = build_rsv_text(rsvs, d.month, d.day, dow)
     btns = [
         {"label": "💬 카톡 내보내기", "action": "block", "messageText": "오늘카톡"},
@@ -258,11 +192,7 @@ async def kakao_tomorrow(request: Request):
     d = now_kst() + timedelta(days=1)
     tmr = d.strftime("%Y-%m-%d")
     dow = DOW_MAP[d.weekday()]
-    conn = get_res_db()
-    rsvs = [dict(r) for r in conn.execute(
-        "SELECT * FROM reservations WHERE date=? ORDER BY time", (tmr,)
-    ).fetchall()]
-    conn.close()
+    rsvs = await asyncio.to_thread(store.list_reservations, tmr)
     text = build_rsv_text(rsvs, d.month, d.day, dow)
     btns = [
         {"label": "📋 예약 페이지", "action": "webLink", "webLinkUrl": f"{BASE_URL}/reservation"}
@@ -275,11 +205,7 @@ async def kakao_export(request: Request):
     d = now_kst()
     today = d.strftime("%Y-%m-%d")
     dow = DOW_MAP[d.weekday()]
-    conn = get_res_db()
-    rsvs = [dict(r) for r in conn.execute(
-        "SELECT * FROM reservations WHERE date=? ORDER BY time", (today,)
-    ).fetchall()]
-    conn.close()
+    rsvs = await asyncio.to_thread(store.list_reservations, today)
     if not rsvs:
         return kakao_res(f"📭 {d.month}월 {d.day}일 ({dow}) 예약이 없습니다.", LINK_BTN)
     text = build_kakao_export(rsvs, d.month, d.day, dow)
@@ -304,11 +230,7 @@ async def kakao_by_date(request: Request):
     month, day = int(m.group(1)), int(m.group(2))
     date_str = f"{year}-{month:02d}-{day:02d}"
     dow = DOW_MAP[datetime(year,month,day).weekday()]
-    conn = get_res_db()
-    rsvs = [dict(r) for r in conn.execute(
-        "SELECT * FROM reservations WHERE date=? ORDER BY time", (date_str,)
-    ).fetchall()]
-    conn.close()
+    rsvs = await asyncio.to_thread(store.list_reservations, date_str)
     if not rsvs:
         return kakao_res(f"📭 {month}월 {day}일 ({dow}) 예약이 없습니다.")
     mg = [r for r in rsvs if r["time"]<"15:00"]
@@ -448,7 +370,6 @@ def parse_reservation_msg(text: str):
 async def kakao_auto(request: Request):
     """
     사용자 발화에서 예약 메시지 감지 → 자동 등록
-    빠른 응답을 위해 파싱 먼저, DB 저장은 백그라운드
     """
     import re, time, random
 
@@ -461,8 +382,7 @@ async def kakao_auto(request: Request):
     parsed = parse_reservation_msg(utterance)
 
     # 날짜만 있는 경우 → 날짜 예약 조회
-    import re as _re
-    date_only = _re.search(r'(\d{1,2})[/월](\d{1,2})', utterance)
+    date_only = re.search(r'(\d{1,2})[/월](\d{1,2})', utterance)
     is_date_query = date_only and ('예약' in utterance or '확인' in utterance) and not parsed
 
     if is_date_query:
@@ -470,11 +390,7 @@ async def kakao_auto(request: Request):
         month, day = int(date_only.group(1)), int(date_only.group(2))
         date_str = f"{year}-{month:02d}-{day:02d}"
         dow = DOW_MAP[datetime(year, month, day).weekday()]
-        conn = get_res_db()
-        rsvs = [dict(r) for r in conn.execute(
-            "SELECT * FROM reservations WHERE date=? ORDER BY time", (date_str,)
-        ).fetchall()]
-        conn.close()
+        rsvs = await asyncio.to_thread(store.list_reservations, date_str)
         text = build_rsv_text(rsvs, month, day, dow)
         return kakao_res(text, LINK_BTN)
 
@@ -488,74 +404,60 @@ async def kakao_auto(request: Request):
             ]
         )
 
-    # 파싱 성공 → 취소 처리
-    if parsed.get('is_cancel'):
-        conn = get_res_db()
-        existing = conn.execute(
-            "SELECT * FROM reservations WHERE date=? AND name=? ORDER BY created DESC",
-            (parsed['date'], parsed['name'])
-        ).fetchone()
-        if existing:
-            old = dict(existing)
-            conn.execute("DELETE FROM reservations WHERE id=?", (old['id'],))
-            # 카카오 히스토리 기록
-            conn.execute(
-                "INSERT INTO kakao_history (action,date,time,name,adult,child,menu,note) VALUES (?,?,?,?,?,?,?,?)",
-                ("취소", old['date'], old['time'], old['name'], old['adult'], old.get('child',0), old.get('menu',''), old.get('note',''))
-            )
-            conn.commit()
-            conn.close()
-            year = now_kst().year
-            d = datetime(year, parsed['month'], parsed['day'])
-            dow = DOW_MAP[d.weekday()]
-            return kakao_res(
-                f"🗑️ 예약이 취소되었습니다.\n\n"
-                f"📅 {parsed['month']}월 {parsed['day']}일 ({dow}) {fmt_time(old['time'])}\n"
-                f"👤 {old['name']} {old['adult']}인",
-                LINK_BTN
-            )
-        else:
-            conn.close()
-            return kakao_res(
-                f"⚠️ 취소할 예약을 찾지 못했어요.\n"
-                f"날짜와 이름을 확인해주세요.",
-                LINK_BTN
-            )
     year = now_kst().year
     d = datetime(year, parsed['month'], parsed['day'])
     dow = DOW_MAP[d.weekday()]
+
+    # 파싱 성공 → 취소 처리
+    if parsed.get('is_cancel'):
+        existing = await asyncio.to_thread(
+            store.latest_reservation_by_date_name, parsed['date'], parsed['name']
+        )
+        if existing:
+            await asyncio.to_thread(store.delete_reservation, existing['id'])
+            await asyncio.to_thread(store.add_history, store.KAKAO_HISTORY, {
+                "action": "취소", "date": existing['date'], "time": existing['time'],
+                "name": existing['name'], "adult": existing.get('adult', 0),
+                "child": existing.get('child', 0), "menu": existing.get('menu', ''),
+                "note": existing.get('note', ''),
+            })
+            return kakao_res(
+                f"🗑️ 예약이 취소되었습니다.\n\n"
+                f"📅 {parsed['month']}월 {parsed['day']}일 ({dow}) {fmt_time(existing['time'])}\n"
+                f"👤 {existing['name']} {existing['adult']}인",
+                LINK_BTN
+            )
+        return kakao_res(
+            "⚠️ 취소할 예약을 찾지 못했어요.\n날짜와 이름을 확인해주세요.",
+            LINK_BTN
+        )
+
     child_str = f".{parsed['child']}" if parsed['child'] > 0 else ""
     pax_str = f"{parsed['adult']}{child_str}인"
     slot = "점심" if parsed['time'] < "15:00" else "저녁"
 
-    # 중복 확인 (빠르게)
-    conn = get_res_db()
-    existing = conn.execute(
-        "SELECT * FROM reservations WHERE date=? AND name=? ORDER BY created DESC",
-        (parsed['date'], parsed['name'])
-    ).fetchone()
-    conn.close()
-
+    # 중복/수정 확인
+    existing = await asyncio.to_thread(
+        store.latest_reservation_by_date_name, parsed['date'], parsed['name']
+    )
     if existing:
-        old = dict(existing)
         # 동일하면 이미 등록됨
-        if (old['time'] == parsed['time'] and old['adult'] == parsed['adult'] and old.get('menu','') == parsed['menu']):
+        if (existing['time'] == parsed['time'] and existing['adult'] == parsed['adult']
+                and existing.get('menu', '') == parsed['menu']):
             return kakao_res(
-                f"⚠️ 이미 등록된 예약입니다!\n📅 {parsed['month']}월 {parsed['day']}일 ({dow}) {fmt_time(old['time'])}\n👤 {old['name']} {old['adult']}{'.'+str(old.get('child',0)) if old.get('child') else ''}인",
+                f"⚠️ 이미 등록된 예약입니다!\n📅 {parsed['month']}월 {parsed['day']}일 ({dow}) {fmt_time(existing['time'])}\n👤 {existing['name']} {existing['adult']}{'.'+str(existing.get('child',0)) if existing.get('child') else ''}인",
                 LINK_BTN
             )
         # 다르면 수정
-        conn2 = get_res_db()
-        conn2.execute(
-            "UPDATE reservations SET time=?,adult=?,child=?,cset=?,menu=?,note=? WHERE id=?",
-            (parsed['time'], parsed['adult'], parsed['child'], parsed['cset'], parsed['menu'], parsed['note'], old['id'])
-        )
-        # 카카오 히스토리 기록
-        conn2.execute(
-            "INSERT INTO kakao_history (action,date,time,name,adult,child,menu,note) VALUES (?,?,?,?,?,?,?,?)",
-            ("수정", parsed['date'], parsed['time'], parsed['name'], parsed['adult'], parsed['child'], parsed['menu'], parsed['note'])
-        )
-        conn2.commit(); conn2.close()
+        await asyncio.to_thread(store.update_reservation, existing['id'], {
+            "time": parsed['time'], "adult": parsed['adult'], "child": parsed['child'],
+            "cset": parsed['cset'], "menu": parsed['menu'], "note": parsed['note'],
+        })
+        await asyncio.to_thread(store.add_history, store.KAKAO_HISTORY, {
+            "action": "수정", "date": parsed['date'], "time": parsed['time'],
+            "name": parsed['name'], "adult": parsed['adult'], "child": parsed['child'],
+            "menu": parsed['menu'], "note": parsed['note'],
+        })
         return kakao_res(
             f"🔄 예약이 수정되었습니다!\n📅 {parsed['month']}월 {parsed['day']}일 ({dow})\n👤 {parsed['name']} {pax_str}",
             LINK_BTN
@@ -563,22 +465,20 @@ async def kakao_auto(request: Request):
 
     # 새 예약 등록
     new_id = hex(int(time.time()*1000))[2:] + ''.join(random.choices('abcdefghijklmnopqrstuvwxyz', k=4))
-    conn3 = get_res_db()
-    conn3.execute(
-        "INSERT INTO reservations (id,date,time,name,adult,child,cset,menu,note) VALUES (?,?,?,?,?,?,?,?,?)",
-        (new_id, parsed['date'], parsed['time'], parsed['name'],
-         parsed['adult'], parsed['child'], parsed['cset'], parsed['menu'], parsed['note'])
-    )
-    # 카카오 히스토리 기록
-    conn3.execute(
-        "INSERT INTO kakao_history (action,date,time,name,adult,child,menu,note) VALUES (?,?,?,?,?,?,?,?)",
-        ("추가", parsed['date'], parsed['time'], parsed['name'], parsed['adult'], parsed['child'], parsed['menu'], parsed['note'])
-    )
-    conn3.commit(); conn3.close()
+    await asyncio.to_thread(store.insert_reservation, {
+        "id": new_id, "date": parsed['date'], "time": parsed['time'], "name": parsed['name'],
+        "adult": parsed['adult'], "child": parsed['child'], "cset": parsed['cset'],
+        "menu": parsed['menu'], "note": parsed['note'],
+    })
+    await asyncio.to_thread(store.add_history, store.KAKAO_HISTORY, {
+        "action": "추가", "date": parsed['date'], "time": parsed['time'],
+        "name": parsed['name'], "adult": parsed['adult'], "child": parsed['child'],
+        "menu": parsed['menu'], "note": parsed['note'],
+    })
 
     lines = [
-        f"✅ 예약이 등록되었습니다!",
-        f"",
+        "✅ 예약이 등록되었습니다!",
+        "",
         f"📅 {parsed['month']}월 {parsed['day']}일 ({dow}) {fmt_time(parsed['time'])} {slot}",
         f"👤 {parsed['name']}",
         f"👥 {pax_str}",
@@ -591,51 +491,6 @@ async def kakao_auto(request: Request):
 # ═══════════════════════════════════════════════
 #  네이버 예약 Gmail 자동 동기화
 # ═══════════════════════════════════════════════
-
-def init_gmail_log_db():
-    """처리한 이메일 ID 저장 (중복 처리 방지) + 네이버 예약 히스토리"""
-    conn = get_res_db()
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS gmail_log (
-            email_id TEXT PRIMARY KEY,
-            action   TEXT,
-            rsv_id   TEXT,
-            created  TEXT DEFAULT (datetime('now','localtime'))
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS naver_history (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            action     TEXT NOT NULL,
-            rsv_id     TEXT,
-            date       TEXT,
-            time       TEXT,
-            name       TEXT,
-            adult      INTEGER,
-            menu       TEXT,
-            old_date   TEXT,
-            old_time   TEXT,
-            old_adult  INTEGER,
-            created    TEXT DEFAULT (datetime('now','localtime'))
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS kakao_history (
-            id       INTEGER PRIMARY KEY AUTOINCREMENT,
-            action   TEXT NOT NULL,
-            date     TEXT,
-            time     TEXT,
-            name     TEXT,
-            adult    INTEGER,
-            child    INTEGER,
-            menu     TEXT,
-            note     TEXT,
-            created  TEXT DEFAULT (datetime('now','localtime'))
-        )
-    """)
-    conn.commit()
-    conn.close()
-
 def get_gmail_service():
     """Gmail API 서비스 객체 생성"""
     from google.oauth2.credentials import Credentials
@@ -652,19 +507,15 @@ def get_gmail_service():
     return build("gmail", "v1", credentials=creds)
 
 def parse_naver_email(subject: str, body: str):
-    """
-    네이버 예약 이메일 파싱
-    확정/취소 구분 후 예약 정보 추출
-    """
+    """네이버 예약 이메일 파싱 — 확정/취소/변경 구분 후 예약 정보 추출"""
     import re
 
-    # 확정/취소/변경 구분
     if "확정" in subject:
         action = "confirm"
     elif "취소" in subject:
         action = "cancel"
     elif "변경" in subject:
-        action = "change"  # 변경: 취소내역 삭제 + 새 예약은 확정 이메일에서 처리
+        action = "change"
     else:
         if "확정" in body:
             action = "confirm"
@@ -675,9 +526,7 @@ def parse_naver_email(subject: str, body: str):
         else:
             return None  # 접수는 무시
 
-    # 예약번호 — 확정/취소는 첫번째, 변경은 신규예약내역의 번호
     if action == "change":
-        # 신규예약내역 섹션의 첫 번째 예약번호
         new_section = body[body.find("신규예약내역"):] if "신규예약내역" in body else body
         rsv_num_m = re.search(r'예약번호\s+(\d+)', new_section)
     else:
@@ -687,11 +536,9 @@ def parse_naver_email(subject: str, body: str):
         return None
     rsv_num = rsv_num_m.group(1)
 
-    # 예약자명
     name_m = re.search(r'예약자명\s+([^\s\n]+님)', body)
     name = name_m.group(1) if name_m else "네이버예약"
 
-    # 이용일시: "2026.03.23.(월) 오후 7:00, 2명"
     dt_m = re.search(
         r'이용일시\s+(\d{4})\.(\d{2})\.(\d{2})\.\([가-힣]\)\s+(오전|오후)\s+(\d{1,2}):(\d{2}),\s*(\d+)명',
         body
@@ -713,7 +560,6 @@ def parse_naver_email(subject: str, body: str):
     date_str = f"{year}-{month}-{day}"
     time_str = f"{hour:02d}:{minute}"
 
-    # 예약상품 → 메뉴 매핑
     menu = ""
     prod_m = re.search(r'예약상품\s+(.+)', body)
     if prod_m:
@@ -727,7 +573,7 @@ def parse_naver_email(subject: str, body: str):
 
     return {
         "action":   action,
-        "rsv_num":  rsv_num,   # 네이버 예약번호 → id로 사용
+        "rsv_num":  rsv_num,
         "date":     date_str,
         "time":     time_str,
         "name":     name,
@@ -738,189 +584,125 @@ def parse_naver_email(subject: str, body: str):
         "note":     "네이버예약",
     }
 
-async def sync_naver_gmail():
-    """
-    Gmail에서 네이버 예약 이메일 가져와서 DB 동기화
-    확정 → 추가, 취소 → 삭제
-    """
-    try:
-        import base64
+def _extract_email_body(payload):
+    """재귀적으로 이메일 본문 추출"""
+    import base64, re
+    if "parts" in payload:
+        for part in payload["parts"]:
+            if part["mimeType"] == "text/plain":
+                data = part["body"].get("data", "")
+                if data:
+                    return base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
+        for part in payload["parts"]:
+            if part["mimeType"] == "text/html":
+                data = part["body"].get("data", "")
+                if data:
+                    html = base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
+                    text = re.sub(r'<[^>]+>', ' ', html)
+                    text = re.sub(r'&nbsp;', ' ', text)
+                    text = re.sub(r'&gt;', '>', text)
+                    text = re.sub(r'\s+', ' ', text)
+                    return text
+        for part in payload["parts"]:
+            result = _extract_email_body(part)
+            if result:
+                return result
+    elif "body" in payload:
+        data = payload["body"].get("data", "")
+        if data:
+            import base64 as b64
+            return b64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
+    return ""
 
-        service = get_gmail_service()
-        conn = get_res_db()
+def _sync_naver_gmail_sync():
+    """Gmail에서 네이버 예약 이메일을 읽어 Firestore에 동기화 (블로킹)."""
+    import re
+    service = get_gmail_service()
 
-        # 검색 범위 넓힘 — 발신자 제한 없이 제목만으로 검색
-        query = '네이버 예약 newer_than:3d'
-        result = service.users().messages().list(
-            userId="me", q=query, maxResults=50
-        ).execute()
+    query = '네이버 예약 newer_than:3d'
+    result = service.users().messages().list(userId="me", q=query, maxResults=50).execute()
+    messages = result.get("messages", [])
+    if not messages:
+        print("📭 새 네이버 예약 이메일 없음")
+        return
 
-        messages = result.get("messages", [])
-        if not messages:
-            print("📭 새 네이버 예약 이메일 없음")
-            conn.close()
-            return
+    added = updated = deleted = skipped = 0
 
-        added = updated = deleted = skipped = 0
+    for msg in messages:
+        email_id = msg["id"]
+        if store.gmail_log_has(email_id):
+            skipped += 1
+            continue
 
-        for msg in messages:
-            email_id = msg["id"]
+        detail = service.users().messages().get(userId="me", id=email_id, format="full").execute()
+        headers = detail["payload"].get("headers", [])
+        subject = next((h["value"] for h in headers if h["name"] == "Subject"), "")
+        body = _extract_email_body(detail["payload"])
 
-            # 이미 처리한 이메일이면 건너뜀
-            already = conn.execute(
-                "SELECT email_id FROM gmail_log WHERE email_id=?", (email_id,)
-            ).fetchone()
-            if already:
-                skipped += 1
-                continue
+        parsed = parse_naver_email(subject, body)
+        if not parsed:
+            store.add_gmail_log(email_id, "skip")
+            skipped += 1
+            continue
 
-            # 이메일 상세 가져오기
-            detail = service.users().messages().get(
-                userId="me", id=email_id, format="full"
-            ).execute()
+        rsv_id = f"naver_{parsed['rsv_num']}"
 
-            # 제목 추출
-            headers = detail["payload"].get("headers", [])
-            subject = next((h["value"] for h in headers if h["name"] == "Subject"), "")
+        if parsed["action"] == "confirm":
+            existed = store.reservation_exists(rsv_id)
+            store.upsert_reservation({
+                "id": rsv_id, "date": parsed["date"], "time": parsed["time"],
+                "name": parsed["name"], "adult": parsed["adult"], "child": 0,
+                "cset": 0, "menu": parsed["menu"], "note": parsed["note"],
+            })
+            if existed:
+                updated += 1
+            else:
+                store.add_history(store.NAVER_HISTORY, {
+                    "action": "추가", "rsv_id": rsv_id, "date": parsed["date"],
+                    "time": parsed["time"], "name": parsed["name"],
+                    "adult": parsed["adult"], "menu": parsed["menu"],
+                })
+                added += 1
 
-            # 본문 추출 (text/plain 우선, 없으면 HTML에서 태그 제거)
-            body = ""
-            payload = detail["payload"]
+        elif parsed["action"] == "cancel":
+            old = store.get_reservation(rsv_id)
+            if old:
+                store.add_history(store.NAVER_HISTORY, {
+                    "action": "취소", "rsv_id": rsv_id, "date": old["date"],
+                    "time": old["time"], "name": old["name"],
+                    "adult": old["adult"], "menu": old.get("menu", ""),
+                })
+            store.delete_reservation(rsv_id)
+            deleted += 1
 
-            def extract_body(payload):
-                """재귀적으로 본문 추출"""
-                import base64, re
-                if "parts" in payload:
-                    # text/plain 먼저 시도
-                    for part in payload["parts"]:
-                        if part["mimeType"] == "text/plain":
-                            data = part["body"].get("data", "")
-                            if data:
-                                return base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
-                    # text/plain 없으면 HTML
-                    for part in payload["parts"]:
-                        if part["mimeType"] == "text/html":
-                            data = part["body"].get("data", "")
-                            if data:
-                                html = base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
-                                # HTML 태그 제거
-                                text = re.sub(r'<[^>]+>', ' ', html)
-                                text = re.sub(r'&nbsp;', ' ', text)
-                                text = re.sub(r'&gt;', '>', text)
-                                text = re.sub(r'\s+', ' ', text)
-                                return text
-                    # 멀티파트면 재귀
-                    for part in payload["parts"]:
-                        result = extract_body(part)
-                        if result:
-                            return result
-                elif "body" in payload:
-                    data = payload["body"].get("data", "")
-                    if data:
-                        return base64.urlsafe_b64decode(data).decode("utf-8", errors="ignore")
-                return ""
-
-            body = extract_body(payload)
-
-            # 파싱
-            parsed = parse_naver_email(subject, body)
-            if not parsed:
-                # 처리 불필요한 이메일도 로그에 기록 (재처리 방지)
-                conn.execute(
-                    "INSERT OR IGNORE INTO gmail_log (email_id, action) VALUES (?,?)",
-                    (email_id, "skip")
-                )
-                skipped += 1
-                continue
-
-            rsv_id = f"naver_{parsed['rsv_num']}"
-
-            if parsed["action"] == "confirm":
-                # 이미 있으면 업데이트, 없으면 추가
-                existing = conn.execute(
-                    "SELECT id FROM reservations WHERE id=?", (rsv_id,)
-                ).fetchone()
-                if existing:
-                    conn.execute(
-                        "UPDATE reservations SET date=?,time=?,name=?,adult=?,menu=?,note=? WHERE id=?",
-                        (parsed["date"], parsed["time"], parsed["name"],
-                         parsed["adult"], parsed["menu"], parsed["note"], rsv_id)
-                    )
-                    updated += 1
-                else:
-                    conn.execute(
-                        "INSERT INTO reservations (id,date,time,name,adult,child,cset,menu,note) VALUES (?,?,?,?,?,?,?,?,?)",
-                        (rsv_id, parsed["date"], parsed["time"], parsed["name"],
-                         parsed["adult"], 0, 0, parsed["menu"], parsed["note"])
-                    )
-                    # 히스토리 기록
-                    conn.execute(
-                        "INSERT INTO naver_history (action,rsv_id,date,time,name,adult,menu) VALUES (?,?,?,?,?,?,?)",
-                        ("추가", rsv_id, parsed["date"], parsed["time"],
-                         parsed["name"], parsed["adult"], parsed["menu"])
-                    )
-                    added += 1
-                    # 카카오 채널 알림
-                    asyncio.create_task(send_kakao_notification(parsed))
-
-            elif parsed["action"] == "cancel":
-                # 히스토리 기록 (삭제 전에)
-                old = conn.execute("SELECT * FROM reservations WHERE id=?", (rsv_id,)).fetchone()
+        elif parsed["action"] == "change":
+            cancel_section = body[body.find("취소내역"):] if "취소내역" in body else ""
+            cancel_nums = re.findall(r'예약번호\s+(\d+)', cancel_section)
+            for cnum in cancel_nums:
+                old_id = f"naver_{cnum}"
+                old = store.get_reservation(old_id)
                 if old:
-                    old = dict(old)
-                    conn.execute(
-                        "INSERT INTO naver_history (action,rsv_id,date,time,name,adult,menu) VALUES (?,?,?,?,?,?,?)",
-                        ("취소", rsv_id, old["date"], old["time"],
-                         old["name"], old["adult"], old.get("menu",""))
-                    )
-                conn.execute("DELETE FROM reservations WHERE id=?", (rsv_id,))
-                deleted += 1
+                    store.add_history(store.NAVER_HISTORY, {
+                        "action": "변경", "rsv_id": rsv_id, "date": parsed["date"],
+                        "time": parsed["time"], "name": parsed["name"],
+                        "adult": parsed["adult"], "menu": parsed["menu"],
+                        "old_date": old["date"], "old_time": old["time"],
+                        "old_adult": old["adult"],
+                    })
+                    store.delete_reservation(old_id)
+                    deleted += 1
+                    print(f"🔄 변경으로 인한 취소 처리: {old_id}")
 
-            elif parsed["action"] == "change":
-                # 변경: 본문에서 취소내역 예약번호 찾아서 삭제
-                import re as _re
-                cancel_section = body[body.find("취소내역"):] if "취소내역" in body else ""
-                new_section    = body[body.find("신규예약내역"):body.find("취소내역")] if "신규예약내역" in body and "취소내역" in body else ""
-                cancel_nums = _re.findall(r'예약번호\s+(\d+)', cancel_section)
-                for cnum in cancel_nums:
-                    old_id = f"naver_{cnum}"
-                    old = conn.execute("SELECT * FROM reservations WHERE id=?", (old_id,)).fetchone()
-                    if old:
-                        old = dict(old)
-                        conn.execute(
-                            "INSERT INTO naver_history (action,rsv_id,date,time,name,adult,menu,old_date,old_time,old_adult) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                            ("변경", rsv_id,
-                             parsed["date"], parsed["time"], parsed["name"], parsed["adult"], parsed["menu"],
-                             old["date"], old["time"], old["adult"])
-                        )
-                        conn.execute("DELETE FROM reservations WHERE id=?", (old_id,))
-                        deleted += 1
-                        print(f"🔄 변경으로 인한 취소 처리: {old_id}")
+        store.add_gmail_log(email_id, parsed["action"], rsv_id)
 
-            # 처리 완료 로그
-            conn.execute(
-                "INSERT OR IGNORE INTO gmail_log (email_id, action, rsv_id) VALUES (?,?,?)",
-                (email_id, parsed["action"], rsv_id)
-            )
+    print(f"✅ 네이버 예약 동기화: 추가 {added} / 수정 {updated} / 삭제 {deleted} / 스킵 {skipped}")
 
-        conn.commit()
-        conn.close()
-        print(f"✅ 네이버 예약 동기화: 추가 {added} / 수정 {updated} / 삭제 {deleted} / 스킵 {skipped}")
-
+async def sync_naver_gmail():
+    """Gmail 동기화 (이벤트 루프를 막지 않도록 스레드에서 실행)."""
+    try:
+        await asyncio.to_thread(_sync_naver_gmail_sync)
     except Exception as e:
         print(f"❌ Gmail 동기화 오류: {e}")
-
-async def send_kakao_notification(parsed: dict):
-    """
-    네이버 예약 확정 시 카카오 채널로 알림 전송
-    카카오 비즈메시지 API 필요 (현재는 로그만 기록)
-    → 추후 카카오 알림톡 API 연동 시 활성화
-    """
-    d = datetime(int(parsed["date"][:4]), int(parsed["date"][5:7]), int(parsed["date"][8:]))
-    dow = DOW_MAP[d.weekday()]
-    h = int(parsed["time"].split(":")[0])
-    t = f"{h-12 if h>=13 else h}:{parsed['time'].split(':')[1]}"
-    print(f"🔔 네이버 새 예약 알림: {d.month}/{d.day}({dow}) {t} {parsed['name']} {parsed['adult']}인 {parsed.get('menu','')}")
 
 # ── 확인용 API ──────────────────────────────
 @app.get("/api/naver-sync")
@@ -930,58 +712,26 @@ async def manual_sync():
     return {"ok": True, "message": "동기화 완료"}
 
 @app.get("/api/naver-history")
-def get_naver_history(limit: int = 10):
-    """네이버 예약 히스토리 조회 (기본 10건)"""
-    conn = get_res_db()
-    rows = conn.execute(
-        "SELECT * FROM naver_history ORDER BY created DESC LIMIT ?", (limit,)
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+async def get_naver_history(limit: int = 10):
+    return await asyncio.to_thread(store.list_history, store.NAVER_HISTORY, limit)
 
 @app.get("/api/kakao-history")
-def get_kakao_history(limit: int = 10):
-    """카카오 챗봇 히스토리 조회 (기본 10건)"""
-    conn = get_res_db()
-    rows = conn.execute(
-        "SELECT * FROM kakao_history ORDER BY created DESC LIMIT ?", (limit,)
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+async def get_kakao_history(limit: int = 10):
+    return await asyncio.to_thread(store.list_history, store.KAKAO_HISTORY, limit)
 
 # ═══════════════════════════════════════════════
-#  백업 기능 — 매일 자정 자동 백업
+#  백업 — 예약 전체 JSON 다운로드
 # ═══════════════════════════════════════════════
-
 @app.get("/api/backup")
-def backup_download():
-    """
-    현재 예약 DB 전체를 JSON으로 다운로드
-    브라우저에서 접속하면 바로 저장 가능
-    """
-    conn = get_res_db()
-    rows = conn.execute("SELECT * FROM reservations ORDER BY date, time").fetchall()
-    conn.close()
-    data = [dict(r) for r in rows]
-    now = datetime.now().strftime("%Y%m%d_%H%M")
+async def backup_download():
+    data = await asyncio.to_thread(store.list_reservations, None)
+    now = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d_%H%M")
     content = json.dumps(data, ensure_ascii=False, indent=2)
     return Response(
         content=content,
         media_type="application/json",
         headers={"Content-Disposition": f"attachment; filename=reservation_backup_{now}.json"}
     )
-
-async def auto_backup():
-    """매일 자정 자동 백업 — Render 로그에 기록"""
-    try:
-        conn = get_res_db()
-        rows = conn.execute("SELECT * FROM reservations ORDER BY date, time").fetchall()
-        conn.close()
-        count = len(rows)
-        now = datetime.now().strftime("%Y-%m-%d %H:%M")
-        print(f"💾 자동 백업 완료: {now} / 총 {count}건")
-    except Exception as e:
-        print(f"❌ 백업 오류: {e}")
 
 if __name__ == "__main__":
     import uvicorn

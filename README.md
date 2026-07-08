@@ -13,22 +13,31 @@
 - **사용 설명서** (`/manual`)
 - **예약 REST API** (`/api/reservations` CRUD + bulk)
 - **카카오 챗봇 스킬** (`/api/kakao/*`) — 카톡 메시지로 예약 등록/취소/조회
-- **네이버 예약 Gmail 동기화** — 10분마다 네이버 예약 확정/취소/변경 메일을 읽어 DB 반영
+- **네이버 예약 Gmail 동기화** — 10분마다 네이버 예약 확정/취소/변경 메일을 읽어 반영
 - **백업** (`/api/backup`) — 예약 전체 JSON 다운로드
+
+## 저장소
+
+예약·로그 데이터는 **Firestore**에 저장한다 (트래커와 같은 Firebase 프로젝트 재사용).
+Render 무료 플랜은 영구 디스크가 없어 SQLite는 재시작마다 데이터가 사라지므로 Firestore를 쓴다.
+컬렉션: `reservations`, `gmail_log`, `naver_history`, `kakao_history`.
 
 ## 실행 (로컬)
 
 ```bash
 pip install -r requirements.txt
-# .env.example 참고해서 환경변수 설정 (RES_DB=reservations.db 로컬 권장)
+# .env.example 참고: FIREBASE_SERVICE_ACCOUNT_JSON, FIREBASE_PROJECT_ID 설정 필요
 python main.py
 ```
 
-## Render 배포
+## Render 배포 (무료 플랜)
 
-1. 이 repo를 Render에 새 Web Service(Docker)로 연결 — `render.yaml` 참고
-2. 환경변수 설정: `BASE_URL`(배포된 실제 주소), `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`
-3. Disk 1GB를 `/app/data`에 마운트 (예약 DB 저장용)
+1. 이 repo를 Render에 새 Web Service(Docker)로 연결 — `render.yaml` 참고 (디스크 불필요)
+2. 환경변수 설정:
+   - `FIREBASE_SERVICE_ACCOUNT_JSON` — 트래커 Render 서비스의 같은 값 복사
+   - `FIREBASE_PROJECT_ID` — `naver-637b4`
+   - `BASE_URL` — 배포된 실제 주소
+   - `GMAIL_CLIENT_ID` / `GMAIL_CLIENT_SECRET` / `GMAIL_REFRESH_TOKEN` (선택 — Gmail 동기화용)
 
 ## 기존 서버에서 데이터 이전
 
