@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: yeonhaeju-reservation
+    runtime: docker
+    plan: free
+    envVars:
+      - key: PORT
+        value: 8000
+      - key: RES_DB
+        value: /app/data/reservations.db
+      - key: BASE_URL
+        sync: false
+      - key: GMAIL_CLIENT_ID
+        sync: false
+      - key: GMAIL_CLIENT_SECRET
+        sync: false
+      - key: GMAIL_REFRESH_TOKEN
+        sync: false
+    disk:
+      name: reservation-data
+      mountPath: /app/data
+      sizeGB: 1
