@@ -1,10 +1,9 @@
-# 연해주 예약 시스템 (아카이브)
+# 연해주 예약 시스템
 
-> **2026-07-08부로 운영 종료.** 네이버 순위 트래커(naver repo)에서 분리해 보관용으로 남긴 코드입니다.
-> 마지막 운영 데이터는 이 폴더의 `reservations-final-backup-20260708.json`(예약 1,015건),
-> `naver_history-final-backup-20260708.json`(1,172건), `kakao_history-final-backup-20260708.json`(103건),
-> 그리고 `reservations.db`에 있습니다 (전부 git 미포함, 로컬 보관).
-> 다시 운영하려면 아래 배포 절차대로 올리면 됩니다.
+> 네이버 순위 트래커(naver repo)에서 분리한 독립 예약 서비스. 별도 Render 서버로 운영한다.
+> 최종 운영 데이터 백업은 `reservations-final-backup-20260708.json`(예약 1,015건),
+> `naver_history-final-backup-20260708.json`(1,172건), `kakao_history-final-backup-20260708.json`(103건)
+> (전부 git 미포함, 로컬 보관). 신규 배포 시 이 데이터를 `/api/reservations/bulk`로 복원한다.
 
 네이버 순위 트래커에서 분리한 독립 예약 관리 서비스.
 
