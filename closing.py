@@ -87,7 +87,8 @@ def looks_like_closing(text: str) -> bool:
             fields.add(_LABELS[match[1].replace(" ", "")])
     return (
         "reported" in fields and len(fields) >= 2
-        or {"lunch", "dinner"}.issubset(fields) and len(fields) >= 3
+        or ({"lunch", "dinner"}.issubset(fields) and len(fields) >= 3
+            and any(_HEADER.match(_compact_date(line)) for line in lines))
     )
 
 

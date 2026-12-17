@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import re
 from datetime import date
 
@@ -12,6 +14,9 @@ from ledger_link import ledger_reply
 # Public channel identifier, not a credential. Binding also requires a random
 # owner-issued code, user ID, and a separate per-channel secret in the header.
 BOT_ID = "69be2401ae4b8e30b5f45bce"
+# Non-reversible verifier for the channel-specific proof. Updating the
+# OwnerVista skill URL requires refreshing this digest and pairing again.
+CHANNEL_DIGEST = "a7b187ad941dba3c4eecf42cdc472decb0b242c3fa581fecd56bba621d69c4f0"
 
 
 def message(text):
@@ -37,7 +42,8 @@ async def handle(request, open_database, today: date):
     secret = request.headers.get("x-yeonhaeju-channel", "")
     bot = body.get("bot")
     if (not re.fullmatch("[0-9a-f]{64}", secret) or not isinstance(bot, dict)
-            or bot.get("id") != BOT_ID):
+            or bot.get("id") != BOT_ID
+            or not hmac.compare_digest(hashlib.sha256(secret.encode("ascii")).hexdigest(), CHANNEL_DIGEST)):
         return message("연해주 챗봇에서 장부를 연결한 뒤 다시 보내 주세요.")
 
     def process():

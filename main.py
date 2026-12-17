@@ -15,7 +15,7 @@ from closing import looks_like_closing
 
 app = FastAPI(title="연해주 예약 시스템")
 scheduler = AsyncIOScheduler(timezone="Asia/Seoul")
-APP_VERSION = "reservation-closing-20261217"
+APP_VERSION = "reservation-bound-20261217"
 
 # 카카오 버튼/링크에 쓰이는 이 서비스의 공개 URL (Render 배포 후 환경변수로 설정)
 BASE_URL = os.environ.get("BASE_URL", "https://yeonhaeju-reservation.onrender.com")
