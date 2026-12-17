@@ -10,10 +10,12 @@ import asyncio, os, json
 
 import store
 from ledger_link import ledger_reply
+from ledger_gateway import handle as handle_ledger
+from closing import looks_like_closing
 
 app = FastAPI(title="연해주 예약 시스템")
 scheduler = AsyncIOScheduler(timezone="Asia/Seoul")
-APP_VERSION = "reservation-ledger-20261217"
+APP_VERSION = "reservation-closing-20261217"
 
 # 카카오 버튼/링크에 쓰이는 이 서비스의 공개 URL (Render 배포 후 환경변수로 설정)
 BASE_URL = os.environ.get("BASE_URL", "https://yeonhaeju-reservation.onrender.com")
@@ -367,6 +369,11 @@ def parse_reservation_msg(text: str):
         'is_cancel': is_cancel,
     }
 
+@app.post("/api/kakao/ledger")
+async def kakao_ledger(request: Request):
+    return await handle_ledger(request, store._db, now_kst().date())
+
+
 @app.post("/api/kakao/auto")
 async def kakao_auto(request: Request):
     """
@@ -383,6 +390,9 @@ async def kakao_auto(request: Request):
     reply = ledger_reply(utterance, now_kst().date()) if isinstance(utterance, str) else None
     if reply is not None:
         return reply
+
+    if isinstance(utterance, str) and (utterance.lstrip().startswith("장부연결") or looks_like_closing(utterance)):
+        return await handle_ledger(request, store._db, now_kst().date())
 
     parsed = parse_reservation_msg(utterance)
 

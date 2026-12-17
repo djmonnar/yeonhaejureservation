@@ -1,0 +1,51 @@
+"""Kakao closing bridge. Existing reservation traffic never enters this handler."""
+from __future__ import annotations
+
+import asyncio
+import re
+from datetime import date
+
+from closing import looks_like_closing
+from ledger_capture import capture_reply
+from ledger_link import ledger_reply
+
+# Public channel identifier, not a credential. Binding also requires a random
+# owner-issued code, user ID, and a separate per-channel secret in the header.
+BOT_ID = "69be2401ae4b8e30b5f45bce"
+
+
+def message(text):
+    return {"version": "2.0", "template": {"outputs": [{"simpleText": {"text": text}}]}}
+
+
+async def handle(request, open_database, today: date):
+    try:
+        data = await request.body()
+        if len(data) > 65536:
+            return message("하루치 마감 보고만 보내 주세요.")
+        body = await request.json()
+        utterance = body["userRequest"]["utterance"]
+        if not isinstance(utterance, str):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return message("마감 보고를 읽지 못했어요.")
+    jump = ledger_reply(utterance, today)
+    if jump:
+        return jump
+    if not (utterance.strip().startswith("장부연결") or looks_like_closing(utterance)):
+        return message("마감 날짜와 총매출, 점심, 저녁, 결제액을 한 메시지로 보내 주세요.")
+    secret = request.headers.get("x-yeonhaeju-channel", "")
+    bot = body.get("bot")
+    if (not re.fullmatch("[0-9a-f]{64}", secret) or not isinstance(bot, dict)
+            or bot.get("id") != BOT_ID):
+        return message("연해주 챗봇에서 장부를 연결한 뒤 다시 보내 주세요.")
+
+    def process():
+        db = open_database()
+        if db.project != "yeonhaeju":
+            raise RuntimeError("Wrong ledger project")
+        return capture_reply(db, body, secret, today)
+    try:
+        return await asyncio.to_thread(process)
+    except Exception:
+        return message("저장 결과를 확인하지 못했습니다. 장부에서 확인해 주세요.")
