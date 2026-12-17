@@ -1,4 +1,4 @@
-"""Read a single daily closing report without accessing the ledger or network.
+"""Split closing reports and parse each day without ledger or network access.
 
 Keep in sync with src/closing.ts. Only commit when sale exists AND both lists
 (errors and warnings) are empty. Authorization and deduplication live upstream.
@@ -39,6 +39,30 @@ _OUTLET = re.compile(r"^(?:연해주|\(연해주\)|\[연해주\])|(?:연해주|\
 _EMPTY = ("", "-", "없음")
 _TYPES = {"sake": "사케", "wine": "와인"}
 
+# Detect the original line headings as well as headings in a paste whose
+# line breaks Kakao folded into spaces. Recheck with the daily parser below.
+_STORE = r"(?:연 *해 *주|\( *연 *해 *주 *\)|\[ *연 *해 *주 *\])"
+_REPORT_START = re.compile(
+    rf"(?<!\S)(?:{_STORE} *)?(?:20)?[0-9]{{2}} *"
+    r"(?:[./-] *[0-9]{1,2} *[./-] *[0-9]{1,2}|년 *[0-9]{1,2} *월 *[0-9]{1,2} *일)\.?"
+    r"(?: *(?:\( *[일월화수목금토] *(?:요일)? *\)|[일월화수목금토](?:요일)?))?"
+    rf"(?: *{_STORE})?(?=$| *(?:총 *매 *출|카 *드|점 *심|저 *녁|현 *금|제 *로 *페 *이|계 *좌|매 *출 *합))",
+    re.MULTILINE,
+)
+_INCOMPLETE_HEADING = re.compile(
+    rf"^(?:{_STORE} *)?(?:[0-9]{{1,4}} *[./년-] *)?[0-9]{{1,2}} *[./월-] *[0-9]{{1,3}}[일.]?"
+    rf"(?: *\(?[일월화수목금토](?:요일)?\)?)?(?: *{_STORE})?(?=$| *총 *매 *출)",
+    re.MULTILINE,
+)
+_DIVIDER = re.compile(
+    r"(?:[-─=]{3,}(?: *[0-9]{4}년 *[0-9]{1,2}월 *[0-9]{1,2}일(?: *[일월화수목금토]요일)? *[-─=]{3,})?|[•·*]{3,})"
+)
+_CHAT_PREFIX = re.compile(
+    r"^(?:\[[^\]\n]{1,80}\] *\[(?:(?:오전|오후) *)?[0-9]{1,2}:[0-9]{2}\]|"
+    r"[0-9]{4}(?:\. *[0-9]{1,2}\. *[0-9]{1,2}\.?|년 *[0-9]{1,2}월 *[0-9]{1,2}일) *"
+    r"(?:오전|오후) *[0-9]{1,2}:[0-9]{2},? *[^:\n]{1,80} *:) *"
+)
+
 
 def _lines(text: str) -> list[str]:
     text = unicodedata.normalize("NFKC", text)
@@ -50,6 +74,32 @@ def _lines(text: str) -> list[str]:
 def _compact_date(line: str) -> str:
     compact = _OUTLET.sub("", line.replace(" ", ""))
     return re.sub(r"^([0-9]+)년([0-9]+)월([0-9]+)일", r"\1-\2-\3", compact)
+
+
+def split_closings(text: str) -> list[str]:
+    """Never discard a prefix or reinterpret a date inside a note as a new day."""
+    lines = [_CHAT_PREFIX.sub("", line) for line in _lines(text)]
+    body = "\n".join(line for line in lines if line and not _DIVIDER.fullmatch(line))
+    starts = []
+    for match in _REPORT_START.finditer(body):
+        offset = match.start()
+        if offset and body[offset - 1] != "\n":
+            # Flat pastes have an amount, quantity, or blank trailing field
+            # before the next date and a financial label after it.
+            if body[match.end():match.end() + 1] in ("", "\n"):
+                continue
+            if not re.search(r"(?:[0-9원병잔-]|없음|누적|와인|사케|추가메뉴)$", body[max(0, offset - 10):offset - 1]):
+                continue
+        if _HEADER.fullmatch(_compact_date(match[0])):
+            starts.append(match)
+    # Keep malformed dates separate so a duplicate day cannot swallow them.
+    offsets = {match.start() for match in starts}
+    starts.extend(match for match in _INCOMPLETE_HEADING.finditer(body) if match.start() not in offsets)
+    starts.sort(key=lambda match: match.start())
+    if len(starts) < 2 or starts[0].start() != 0:
+        return [text]
+    ends = [match.start() for match in starts[1:]] + [len(body)]
+    return [match[0] + "\n" + body[match.end():end].strip() for match, end in zip(starts, ends)]
 
 
 def _unfold(lines: list[str]) -> tuple[list[str], set[str]]:

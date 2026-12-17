@@ -28,7 +28,7 @@ async def handle(request, open_database, today: date):
     try:
         data = await request.body()
         if len(data) > 65536:
-            return message("하루치 마감 보고만 보내 주세요.")
+            return message("마감 보고를 8,000자 이내로 나눠 보내 주세요.")
         body = await request.json()
         utterance = body["userRequest"]["utterance"]
         if not isinstance(utterance, str):

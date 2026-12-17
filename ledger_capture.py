@@ -1,4 +1,4 @@
-"""Redeem an owner-issued challenge or atomically capture a new day's sales.
+"""Redeem an owner-issued challenge or atomically capture new daily sales.
 
 The caller must verify the trusted Kakao delivery channel and supply its stable
 HMAC separately. Never take the channel key or the current date from a payload.
@@ -14,9 +14,9 @@ from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
 if __package__:
-    from .closing import looks_like_closing, parse_closing
+    from .closing import looks_like_closing, parse_closing, split_closings
 else:
-    from closing import looks_like_closing, parse_closing
+    from closing import looks_like_closing, parse_closing, split_closings
 
 
 _PAIR = re.compile(r"장부연결[ \t]+([0-9a-f]{32})")
@@ -30,10 +30,10 @@ def _reply(text: str) -> dict:
     return {"version": "2.0", "template": {"outputs": [{"simpleText": {"text": text}}]}}
 
 
-def _saved(month: str) -> dict:
+def _saved(month: str, title="마감 보고를 등록했어요.", description="장부에서 매출과 주류 판매 내역을 확인하세요.") -> dict:
     card = {
-        "title": "마감 보고를 등록했어요.",
-        "description": "장부에서 매출과 주류 판매 내역을 확인하세요.",
+        "title": title,
+        "description": description,
         "buttons": [{
             "label": "매출 내역 보기",
             "action": "webLink",
@@ -41,6 +41,96 @@ def _saved(month: str) -> dict:
         }],
     }
     return {"version": "2.0", "template": {"outputs": [{"basicCard": card}]}}
+
+
+def _batch_reply(saved, existing, conflicts, issues, future, invalid, repeats) -> dict:
+    title = f"마감 {len(saved)}일 등록 · 기존 {len(existing)}일 건너뜀"
+    if repeats:
+        title += f" · 반복 {repeats}건 제외"
+    all_days = [*saved, *existing, *conflicts, *issues, *future]
+    same_month = len({day[:7] for day in all_days}) == 1
+    lines = []
+    for label, days in (("등록", saved), ("이미 등록", existing), ("같은 날짜에 다른 내용", conflicts),
+                        ("보고 확인", issues), ("미래 날짜", future)):
+        if days:
+            dates = ", ".join(day[-2:] if same_month else day[2:].replace("-", "/") for day in sorted(days))
+            if same_month:
+                dates = f"{int(days[0][5:7])}월 {dates}일"
+            lines.append(label + " " + dates)
+    if invalid:
+        lines.append("날짜 확인 " + ", ".join(map(str, invalid)) + "번째 보고")
+    description = "\n".join(lines)
+    if not saved and not existing:
+        return _reply(title + "\n" + description)
+    month = max(saved or existing)[:7]
+    # The OwnerVista relay truncates card descriptions to 100 characters.
+    if len(description) > 100:
+        return _reply(f"{title}\n{description}\nhttps://yeonhaeju.web.app/?month={month}#sales")
+    return _saved(month, title, description)
+
+
+def _capture_sales(db, main, tx, text: str, today: date) -> dict:
+    if len(text) > 8000 or "\0" in text:
+        return _reply("저장하지 않았어요. 마감 보고를 8,000자 이내로 나눠 보내 주세요.")
+    reports = split_closings(text)
+    if len(reports) > 31:
+        return _reply("저장하지 않았어요. 한 번에 마감 보고를 31건까지 보내 주세요.")
+
+    grouped = {}
+    invalid = []
+    single = len(reports) == 1
+    for index, report in enumerate(reports, 1):
+        result = parse_closing(report)
+        sale = result["sale"]
+        issues = result["errors"] + result["warnings"]
+        if single and (issues or not sale):
+            hint = issues[0] if issues else "날짜와 매출 내역을 확인해 주세요."
+            return _reply("마감 보고를 저장하지 않았어요.\n" + hint)
+        if not sale:
+            invalid.append(index)
+            continue
+        grouped.setdefault(sale["date"], []).append((sale, issues))
+
+    # Read every target in this transaction before staging any creations.
+    # BatchGetDocuments does not guarantee the order of the results.
+    refs = {day: main.collection("sales").document(day) for day in sorted(grouped)}
+    if len(refs) > 1 and hasattr(db, "get_all"):
+        exists = {s.id for s in db.get_all(list(refs.values()), transaction=tx) if s.exists}
+    else:
+        exists = {day for day, ref in refs.items() if ref.get(transaction=tx).exists}
+
+    ready = {}
+    conflicts, review, future = [], [], []
+    repeats = 0
+    for day in refs:
+        versions = grouped[day]
+        sale = versions[0][0]
+        if day in exists:
+            continue
+        if date.fromisoformat(day) > today:
+            future.append(day)
+        elif any(item != sale for item, _ in versions):
+            conflicts.append(day)
+        elif any(problems for _, problems in versions):
+            review.append(day)
+        else:
+            ready[day] = sale
+            repeats += len(versions) - 1
+
+    if single and future:
+        return _reply("미래 날짜라 저장하지 않았어요. 마감 날짜를 확인해 주세요.")
+    if single and exists:
+        return _reply("해당 날짜의 매출이 이미 있어요. 수정하려면 장부에서 확인하세요.")
+    if ready:
+        revision = (main.get(transaction=tx).to_dict() or {}).get("revision")
+        if type(revision) is not int or not 0 <= revision < 2**53 - 1:
+            return _reply(_UNCERTAIN)
+        for day, sale in ready.items():
+            tx.create(refs[day], {**sale, "id": str(uuid4())})
+        tx.update(main, {"revision": revision + 1})
+        if single:
+            return _saved(next(iter(ready))[:7])
+    return _batch_reply(list(ready), sorted(exists), conflicts, review, future, invalid, repeats)
 
 
 def _fingerprint(body: dict, key: str) -> str | None:
@@ -118,24 +208,7 @@ def capture_reply(db, body: dict, channel_key: str, today: date) -> dict | None:
             ):
                 return _reply(_DENIED)
 
-            result = parse_closing(text)
-            issues = result["errors"] + result["warnings"]
-            sale = result["sale"]
-            if issues or not sale:
-                hint = issues[0] if issues else "날짜와 매출 내역을 확인해 주세요."
-                return _reply("마감 보고를 저장하지 않았어요.\n" + hint)
-            if date.fromisoformat(sale["date"]) > today:
-                return _reply("미래 날짜라 저장하지 않았어요. 마감 날짜를 확인해 주세요.")
-
-            target = main.collection("sales").document(sale["date"])
-            if target.get(transaction=tx).exists:
-                return _reply("해당 날짜의 매출이 이미 있어요. 수정하려면 장부에서 확인하세요.")
-            revision = (main.get(transaction=tx).to_dict() or {}).get("revision")
-            if type(revision) is not int or not 0 <= revision < 2**53 - 1:
-                return _reply(_UNCERTAIN)
-            tx.create(target, {**sale, "id": str(uuid4())})
-            tx.update(main, {"revision": revision + 1})
-            return _saved(sale["date"][:7])
+            return _capture_sales(db, main, tx, text, today)
 
         return capture(db.transaction())
     except Exception:
