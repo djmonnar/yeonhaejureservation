@@ -131,7 +131,7 @@ def _drinks(text: str, kind: str) -> list[dict] | None:
             if name or unit:
                 return None
             continue
-        marker = re.fullmatch(r"(잔|병)(사케|와인)?", token)
+        marker = re.fullmatch(r"(잔|병)(사케|와인)?", "잔" if token == "잔술" else token)
         if marker:
             if name or unit or (marker[2] and marker[2] != kind):
                 return None
@@ -170,6 +170,8 @@ def parse_closing(text: str) -> dict:
         return _invalid("마감 보고를 붙여넣어 주세요.")
     if len(text) > 8000 or "\0" in text:
         return _invalid("한 번에 하루치 보고만 8,000자 이내로 입력하세요.")
+    text = re.sub(r"(^|[\s,;/·])잔 *(사케|와인) *\(잔술\)", r"\1잔\2", unicodedata.normalize("NFKC", text))
+    text = re.sub(r"(^|[\s,;/·])잔 +술(?=\s)", r"\1잔술", text)
     lines, _ = _unfold(_lines(text))
     if len(lines) > 160:
         return _invalid("한 번에 하루치 보고만 입력하세요.")
@@ -213,7 +215,7 @@ def parse_closing(text: str) -> dict:
         key = _LABELS[match[1].replace(" ", "")] if match else None
         raw = match[2] if match else line
         marked = re.match(r"^(?:잔|병) *(사케|와인)", line)
-        kind = _TYPES.get(key) if key else (marked[1] if marked else section)
+        kind = _TYPES.get(key) if key else (marked[1] if marked else section or ("사케" if line.startswith("잔술 ") else None))
         section = None
         if kind and (raw in _EMPTY or re.fullmatch(r"(?:판매내역|판매|내역) *[:=]?", raw)):
             section = kind
@@ -278,7 +280,5 @@ def parse_closing(text: str) -> dict:
             warnings.append(kind + " 판매 내역이 있습니다. 매출액이 0원인지 확인하세요.")
         if not has_items and sale[key]:
             warnings.append(kind + " 매출이 있습니다. 판매 품명과 수량을 확인하세요.")
-    unique = {(d["type"], d["unit"], d["name"]) for d in closing["drinks"]}
-    if len(unique) != len(closing["drinks"]):
-        warnings.append("같은 주류가 여러 번 나옵니다. 품명과 수량을 확인하세요.")
+    # Each sale is retained. The ledger combines quantities by product and serving unit.
     return {"sale": sale, "errors": errors, "warnings": warnings}
