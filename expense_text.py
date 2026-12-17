@@ -205,8 +205,11 @@ def _payroll(text: str, today: date) -> list[dict]:
                     raise ValueError("합계와 직원별 지급액의 합이 다릅니다.")
                 continue
             if columns:
-                # Messaging middleware may trim trailing blank TSV cells.
-                if tabular and index == len(lines) and len(cells) < len(header):
+                # Kakao can trim blank cells at the end of the message. Only
+                # restore known optional fields, never infer a missing pay column.
+                optional_tail = set(_PAY_DATES) | _PAY_KINDS | {"비고", "메모"}
+                if (tabular and index == len(lines) and len(cells) < len(header)
+                        and all(h.replace(" ", "") in optional_tail for h in header[len(cells):])):
                     cells.extend([""] * (len(header) - len(cells)))
                 if len(cells) != len(header):
                     raise ValueError("표의 제목과 각 줄의 열 개수를 맞춰 주세요.")
