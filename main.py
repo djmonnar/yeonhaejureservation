@@ -9,10 +9,11 @@ from datetime import datetime, timezone, timedelta
 import asyncio, os, json
 
 import store
+from ledger_link import ledger_reply
 
 app = FastAPI(title="연해주 예약 시스템")
 scheduler = AsyncIOScheduler(timezone="Asia/Seoul")
-APP_VERSION = "reservation-firestore-20260708"
+APP_VERSION = "reservation-ledger-20261217"
 
 # 카카오 버튼/링크에 쓰이는 이 서비스의 공개 URL (Render 배포 후 환경변수로 설정)
 BASE_URL = os.environ.get("BASE_URL", "https://yeonhaeju-reservation.onrender.com")
@@ -379,6 +380,10 @@ async def kakao_auto(request: Request):
     except:
         return kakao_res("메시지를 읽을 수 없어요.")
 
+    reply = ledger_reply(utterance, now_kst().date()) if isinstance(utterance, str) else None
+    if reply is not None:
+        return reply
+
     parsed = parse_reservation_msg(utterance)
 
     # 날짜만 있는 경우 → 날짜 예약 조회
@@ -400,7 +405,8 @@ async def kakao_auto(request: Request):
             "안녕하세요 연해주입니다 😊\n원하시는 항목을 선택해주세요.",
             [
                 {"label": "📅 오늘 예약 확인", "action": "block", "messageText": "오늘예약확인"},
-                {"label": "📋 예약 페이지", "action": "webLink", "webLinkUrl": f"{BASE_URL}/reservation"}
+                {"label": "📋 예약 페이지", "action": "webLink", "webLinkUrl": f"{BASE_URL}/reservation"},
+                {"label": "매출 분석", "action": "webLink", "webLinkUrl": "https://yeonhaeju.web.app/#income"}
             ]
         )
 
