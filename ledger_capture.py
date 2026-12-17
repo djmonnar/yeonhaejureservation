@@ -15,13 +15,15 @@ from uuid import uuid4
 
 if __package__:
     from .closing import looks_like_closing, parse_closing, split_closings
+    from .ledger_expense import capture_expenses, looks_like_expense
 else:
     from closing import looks_like_closing, parse_closing, split_closings
+    from ledger_expense import capture_expenses, looks_like_expense
 
 
 _PAIR = re.compile(r"장부연결[ \t]+([0-9a-f]{32})")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_DENIED = "장부와 연결된 카카오톡에서만 마감 보고를 등록할 수 있어요."
+_DENIED = "장부와 연결된 카카오톡에서만 등록할 수 있어요. 장부 설정에서 연결을 확인하세요."
 _INVALID_CODE = "장부를 연결하지 못했어요. 장부에서 새 연결 코드를 발급받아 주세요."
 _UNCERTAIN = "처리 결과를 확인할 수 없어요. 장부를 확인한 뒤 다시 시도해 주세요."
 
@@ -170,7 +172,8 @@ def capture_reply(db, body: dict, channel_key: str, today: date) -> dict | None:
     if not isinstance(text, str):
         return None
     pairing = text.lstrip().startswith("장부연결")
-    if not pairing and not looks_like_closing(text):
+    expense = looks_like_expense(text)
+    if not pairing and not expense and not looks_like_closing(text):
         return None
     challenge = None
     if pairing:
@@ -199,7 +202,7 @@ def capture_reply(db, body: dict, channel_key: str, today: date) -> dict | None:
                 if not _redeemable(binding, challenge, now):
                     return _reply(_INVALID_CODE)
                 tx.set(link, {"senderHash": sender, "linkedAt": firestore.SERVER_TIMESTAMP})
-                return _reply("장부와 연결했어요. 이제 이 카카오톡에서 마감 보고를 보내세요.")
+                return _reply("장부와 연결했어요. 마감 보고와 지출을 이 대화에서 등록하세요. 예시는 ‘장부 도움말’을 보내면 볼 수 있어요.")
 
             if (
                 binding.keys() != {"senderHash", "linkedAt"}
@@ -208,6 +211,9 @@ def capture_reply(db, body: dict, channel_key: str, today: date) -> dict | None:
             ):
                 return _reply(_DENIED)
 
+            if expense:
+                now = getattr(snapshot, "read_time", None) or datetime.now(timezone.utc)
+                return capture_expenses(main, tx, text, today, sender, binding["linkedAt"], now)
             return _capture_sales(db, main, tx, text, today)
 
         return capture(db.transaction())

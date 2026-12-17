@@ -12,6 +12,7 @@ import store
 from ledger_link import ledger_reply
 from ledger_gateway import handle as handle_ledger
 from ledger_photo import purge_photo_drafts
+from ledger_expense import looks_like_expense, purge_expense_draft
 from closing import looks_like_closing
 
 app = FastAPI(title="연해주 예약 시스템")
@@ -62,6 +63,7 @@ async def startup():
     scheduler.add_job(sync_naver_gmail, "interval", minutes=10, id="gmail_sync", replace_existing=True)
     scheduler.add_job(keep_alive, "interval", minutes=14, id="keep_alive", replace_existing=True)
     scheduler.add_job(purge_photo_drafts, "interval", hours=1, args=[store._db], id="ledger_photo_cleanup", replace_existing=True)
+    scheduler.add_job(purge_expense_draft, "interval", minutes=10, args=[store._db], id="ledger_expense_cleanup", replace_existing=True)
     scheduler.start()
     print("스케줄러 시작")
     # 서버 시작 시 즉시 1회 동기화 (누락 방지)
@@ -393,7 +395,7 @@ async def kakao_auto(request: Request):
     if reply is not None:
         return reply
 
-    if isinstance(utterance, str) and (utterance.lstrip().startswith("장부연결") or looks_like_closing(utterance)):
+    if isinstance(utterance, str) and (utterance.lstrip().startswith("장부연결") or looks_like_expense(utterance) or looks_like_closing(utterance)):
         return await handle_ledger(request, store._db, now_kst().date())
 
     parsed = parse_reservation_msg(utterance)
