@@ -9,6 +9,7 @@ from datetime import date
 
 from closing import looks_like_closing
 from ledger_capture import capture_reply
+from ledger_photo import photo_reply
 from ledger_link import ledger_reply
 
 # Public channel identifier, not a credential. Binding also requires a random
@@ -37,7 +38,8 @@ async def handle(request, open_database, today: date):
     jump = ledger_reply(utterance, today)
     if jump:
         return jump
-    if not (utterance.strip().startswith("장부연결") or looks_like_closing(utterance)):
+    photo = utterance == "미조수산사진" and "photo" in body["userRequest"]
+    if not (photo or utterance.strip().startswith("장부연결") or looks_like_closing(utterance)):
         return message("마감 날짜와 총매출, 점심, 저녁, 결제액을 한 메시지로 보내 주세요.")
     secret = request.headers.get("x-yeonhaeju-channel", "")
     bot = body.get("bot")
@@ -50,8 +52,12 @@ async def handle(request, open_database, today: date):
         db = open_database()
         if db.project != "yeonhaeju":
             raise RuntimeError("Wrong ledger project")
+        if photo:
+            return photo_reply(db, body, secret, today)
         return capture_reply(db, body, secret, today)
     try:
         return await asyncio.to_thread(process)
     except Exception:
+        if photo:
+            return message("사진 처리 상태를 확인할 수 없어요. 잠시 뒤 사진을 다시 보내 주세요.")
         return message("저장 결과를 확인하지 못했습니다. 장부에서 확인해 주세요.")
